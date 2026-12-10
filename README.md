@@ -33,8 +33,8 @@ raw (as loaded)  →  stg (cleaned)  →  dw (star schema)  →  Tableau
 |---|---|---|
 | 1. Load raw data | `01_load_raw.sql` | ✅ Done |
 | 2. Data quality audit | `02_data_quality.sql` | ✅ Done |
-| 3. Cleaning and staging | `03_staging.sql` | ⏳ In progress |
-| 4. Star schema | `04_warehouse.sql` | ⬜ |
+| 3. Cleaning and staging | `03_staging.sql` | ✅ Done |
+| 4. Star schema | `04_warehouse.sql` | ⏳ In progress |
 | 5. Business analysis | `05_analysis/` | ⬜ |
 | 6. Pipeline and performance | `06_pipeline.sql` | ⬜ |
 | 7. Tableau dashboard | link to follow | ⬜ |
@@ -58,12 +58,36 @@ raw (as loaded)  →  stg (cleaned)  →  dw (star schema)  →  Tableau
 
 **Notable detail:** of the 634 incomplete journeys, 594 were charged the £9.90 maximum fare (501 on Adult cards, 93 on Student cards). The other 40 were charged £0.00 because they were made on Freedom Pass (29) and Child (11) cards, which travel free.
 
+## Phase 3: Cleaning and staging
+
+`03_staging.sql` fixes the issues found in Phase 2 and builds clean copies of every table in the `stg` schema. The `raw` tables are never changed.
+
+| Issue | Decision | Before (raw) | After (stg) |
+|---|---|---|---|
+| DQ1 Incomplete journeys | Kept and flagged with `is_incomplete` | 634 | 634 |
+| DQ2 Duplicate taps | Repeat tap removed, first tap kept | 25 | 0 |
+| DQ3a Exit before entry | n/a | 0 | 0 |
+| DQ3b Journeys under 60 seconds | Moved to `stg.rejected_journeys` with a reason | 12 | 0 |
+| DQ4 Orphan station IDs | n/a | 0 | 0 |
+
+**Reconciliation:** no row is lost or invented.
+
+| Table | Raw rows | Staged rows | Removed or rejected | Status |
+|---|---|---|---|---|
+| journeys | 21,496 | 21,484 | 12 | OK |
+| taps | 42,383 | 42,358 | 25 | OK |
+
+**New columns for analysis:** `stg.journeys` adds journey date, hour, day name, weekend and peak flags, and journey time in minutes; `stg.service` adds the delay against the timetable and a late flag; `stg.disruptions` adds the duration.
+
+**Assumptions:** peak = weekdays 06:30–09:30 and 16:00–19:00 (by entry time); a service is late when it runs more than 2 minutes behind schedule.
+
 ## How to run
 
 Run the scripts in order in SQL Server Management Studio (or with `sqlcmd`):
 
 1. `01_load_raw.sql`
 2. `02_data_quality.sql`
+3. `03_staging.sql`
 
 `01_load_raw.sql` is about 5.5 MB. If SSMS is slow to open it, run:
 
