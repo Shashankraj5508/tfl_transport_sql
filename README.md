@@ -56,6 +56,8 @@ raw (as loaded)  →  stg (cleaned)  →  dw (star schema)  →  Tableau
 | DQ3b | Validity | Journeys under 60 seconds | 12 | 0.06% of completed journeys | Exclude from journey-time analysis; keep in a rejected table |
 | DQ4 | Integrity | Station IDs not in the stations table | 0 | 0% | No action; check kept for future loads |
 
+<img width="761" height="240" alt="image" src="https://github.com/user-attachments/assets/9399d933-4a6d-4d15-87fc-0d42f0f5fc54" />
+
 **Notable detail:** of the 634 incomplete journeys, 594 were charged the £9.90 maximum fare (501 on Adult cards, 93 on Student cards). The other 40 were charged £0.00 because they were made on Freedom Pass (29) and Child (11) cards, which travel free.
 
 ## Phase 3: Cleaning and staging
