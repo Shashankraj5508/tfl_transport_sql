@@ -70,6 +70,9 @@ raw (as loaded)  →  stg (cleaned)  →  dw (star schema)  →  Tableau
 | DQ3b Journeys under 60 seconds | Moved to `stg.rejected_journeys` with a reason | 12 | 0 |
 | DQ4 Orphan station IDs | n/a | 0 | 0 |
 
+<img width="672" height="317" alt="dq_before_after" src="https://github.com/user-attachments/assets/1c91986a-07a0-4fc3-96ea-9839cd1ae747" />
+
+
 **Reconciliation:** no row is lost or invented.
 
 | Table | Raw rows | Staged rows | Removed or rejected | Status |
