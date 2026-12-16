@@ -35,7 +35,7 @@ raw (as loaded)  →  stg (cleaned)  →  dw (star schema)  →  Tableau
 | 2. Data quality audit | `02_data_quality.sql` | ✅ Done |
 | 3. Cleaning and staging | `03_staging.sql` | ✅ Done |
 | 4. Star schema | `04_warehouse.sql` | ✅ Done |
-| 5. Business analysis | `05_analysis/` | ⬜ |
+| 5. Business analysis | `05_analysis/` | 🟡 Demand done; revenue, customers and service next |
 | 6. Pipeline and performance | `06_pipeline.sql` | ⬜ |
 | 7. Tableau dashboard | link to follow | ⬜ |
 | 8. Findings and write-up | this README | ⬜ |
@@ -123,6 +123,62 @@ raw (as loaded)  →  stg (cleaned)  →  dw (star schema)  →  Tableau
 
 A reconciliation check at the end confirms every staged row reached the warehouse.
 
+## Phase 5: Business analysis
+
+Eighteen business questions in four themes, each answered on the `dw` star schema. Every query states its assumptions in a header and ends with a one-line finding.
+
+| Theme | Asked by | Questions | Status |
+|---|---|---|---|
+| Demand | Planning team | D1–D5 | ✅ Done |
+| Revenue | Finance team | R1–R4 | ⬜ |
+| Customers | Customer and marketing team | C1–C4 | ⬜ |
+| Service performance | Operations team | S1–S5 | ⬜ |
+
+### Demand: where and when do people travel?
+
+| # | Question | Technique |
+|---|---|---|
+| D1 | Which 10 stations have the most entries, and what share of all journeys do they carry? | `SUM(COUNT(*)) OVER ()` for % of total; running total with `ROWS UNBOUNDED PRECEDING` |
+| D2 | How does demand change by hour, on weekdays vs weekends? | Averages per day, with day counts from the calendar table |
+| D3 | What is each station's busiest 15-minute window on a weekday? | Time bucketing with `TIMEFROMPARTS`; `DENSE_RANK` per station |
+| D4 | Which 20 origin–destination pairs are travelled most in the weekday morning peak? | `dim_station` joined twice (entry and exit) |
+| D5 | Which line carries the most journeys, and how did each line change month on month? | Journeys per day by month; `LAG` for the change from the previous month |
+
+**Busiest stations (D1):** the 10 busiest of 28 stations carry **57.55%** of all entries. Stratford is the busiest, with 1,736 entries (8.08%), followed by King's Cross St. Pancras (6.38%) and Euston (5.90%).
+
+**Demand by hour (D2):** weekdays have two sharp commuter peaks, about **63 journeys per weekday** at 08:00–09:00 (62 at 07:00–08:00) and about 60 an hour at 17:00–19:00. By 09:00 demand has already fallen to 5 an hour. Weekends have no peaks; demand is spread through the middle of the day, highest at 12:00 (6.3 per weekend day). At 08:00 a weekday is about **25 times busier** than a weekend day, but between 10:00 and 16:00 a weekend day is busier than a weekday.
+
+**Top morning routes (D4):** the busiest weekday morning-peak journey is **London Bridge → Waterloo** (193 journeys), almost level with Stratford → Bank (192) and Brixton → Victoria (189). Heathrow Terminals 2 & 3 → Canary Wharf (zone 6 to zone 2) is the longest of the top routes and has the highest average fare, £7.26.
+
+**Journeys by line (D5):** the Victoria line carries the most journeys, 5,690 (26.5% of the total), followed by Central (3,971) and Northern (3,693). **Every line fell from January to February**, by between 8% (Victoria) and 24% (District), measured as journeys per day. In March every line stayed roughly level (−3% to +1.5%). Across the network, journeys per day dropped 13% from January (261) to February (227) and then held steady in March (227). A one-off drop that does not recover fits a change in travel habits after January, such as a shift to hybrid working, rather than a short-term dip; C2 tests this directly.
+
+| Line | Jan per day | Feb per day | Mar per day | Jan→Feb | Feb→Mar |
+|---|---|---|---|---|---|
+| Victoria | 67.0 | 61.5 | 61.1 | −8.22% | −0.65% |
+| Central | 47.0 | 42.3 | 42.9 | −10.03% | +1.46% |
+| Northern | 46.5 | 38.0 | 38.4 | −18.33% | +1.03% |
+| Elizabeth line | 41.3 | 35.7 | 34.6 | −13.66% | −3.08% |
+| Jubilee | 39.8 | 34.7 | 35.1 | −12.72% | +1.01% |
+| District | 15.0 | 11.4 | 11.4 | −24.45% | −0.02% |
+| DLR | 4.5 | 3.6 | 3.5 | −20.13% | −2.52% |
+
+**Busiest 15 minutes (D3):** the most crowded moment is **Stratford at 08:00–08:15**, with about 2.1 entries per weekday, followed by Brixton at 07:45–08:00 (2.0).
+
+| Busiest window | Stations |
+|---|---|
+| Morning, 07:30–08:15 | 18 (most often 08:00–08:15: 10 stations) |
+| Evening, 17:45–18:30 | 10 |
+| Tied, morning and evening | 1 (Shepherd's Bush, 07:45 and 17:45) |
+
+Shepherd's Bush appears in both rows, so the 28 stations are counted as 17 morning, 10 evening and 1 tied. Planning staff around one network-wide peak would under-serve the 10 stations that are busiest in the evening; each station's own peak should drive its staffing. Counts are small because the dataset is a 450-card sample; the timing pattern is the finding.
+
+**Judgement calls that changed the results:**
+
+- **Compare like with like.** The data covers 64 weekdays but only 26 weekend days, so weekday and weekend demand are compared as averages per day, not totals.
+- **Count days from the calendar, not from the data.** A first version of D5 counted only the days that had journeys. For the DLR in February that gave 26 days instead of 28, because nobody travelled on the line on 2 days, so its daily average was overstated by about 7.5% (101 ÷ 26 = 3.88 instead of 101 ÷ 28 = 3.61). Day counts now come from `dim_date`, so a day with no journeys still counts.
+- **Keep ties visible.** `DENSE_RANK` rather than `ROW_NUMBER`, so a station with two equally busy windows shows both.
+- **Missing is not zero.** January has no previous month, so its month-on-month change is `NULL`, not growth from 0 (`LAG` with no default value).
+
 ## How to run
 
 Run the scripts in order in SQL Server Management Studio (or with `sqlcmd`):
@@ -131,6 +187,7 @@ Run the scripts in order in SQL Server Management Studio (or with `sqlcmd`):
 2. `02_data_quality.sql`
 3. `03_staging.sql`
 4. `04_warehouse.sql`
+5. The scripts in `05_analysis/`, in any order (each question runs on its own)
 
 `01_load_raw.sql` is about 5.5 MB. If SSMS is slow to open it, run:
 
@@ -142,4 +199,4 @@ sqlcmd -S localhost\SQLEXPRESS -E -i 01_load_raw.sql
 
 Microsoft SQL Server (T-SQL), SQL Server Management Studio, Tableau Public.
 
-**SQL techniques so far:** CTEs (including recursive), window functions (`LAG`, `ROW_NUMBER`), conditional aggregation, self-joins, anti-joins (`LEFT JOIN … IS NULL`, `NOT EXISTS`), time-range joins for overlapping intervals, `CROSS APPLY` / `OUTER APPLY`, schemas, primary and foreign keys, views, and row-count reconciliation.
+**SQL techniques so far:** CTEs (including recursive), window functions (`LAG`, `ROW_NUMBER`, `DENSE_RANK`, `RANK`, running totals with `ROWS UNBOUNDED PRECEDING`), time bucketing with `TIMEFROMPARTS`, conditional aggregation, self-joins, anti-joins (`LEFT JOIN … IS NULL`, `NOT EXISTS`), time-range joins for overlapping intervals, `CROSS APPLY` / `OUTER APPLY`, schemas, primary and foreign keys, views, and row-count reconciliation.
