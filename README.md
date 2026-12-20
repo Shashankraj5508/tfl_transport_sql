@@ -191,15 +191,15 @@ Shepherd's Bush appears in both rows, so the 28 stations are counted as 17 morni
 
 **Total fare revenue is £79,910.55 from 21,484 journeys.**
 
-**Revenue by zone (R1):** Zone 1 brings in **44.15%** of all fare revenue (£35,278.10), and Zones 1–3 together bring in 83%. Revenue is heavily peak-driven everywhere: **79–87%** of each zone's revenue comes from peak journeys. Zone 6 journeys cost twice as much on average (**£7.01**, against about £3.50 in Zones 1–3), so Zone 6 brings in 9.70% of revenue from 5% of journeys. Zone 5 does not appear as an entry zone.
+**Revenue by zone (R1):** Zone 1 brings in **44.15%** of all fare revenue (£35,278.10), and Zones 1–3 together bring in 83%. Revenue is heavily peak-driven everywhere: **78–86%** of each zone's revenue comes from peak journeys (83% overall). Zone 6 journeys cost twice as much on average (**£7.01**, against about £3.50 in Zones 1–3), so Zone 6 brings in 9.70% of revenue from 5% of journeys. Zone 5 does not appear as an entry zone.
 
 | Entry zone | Journeys | Revenue | % of revenue | Peak % | Avg fare |
 |---|---|---|---|---|---|
-| 1 | 10,084 | £35,278.10 | 44.15% | 83.99% | £3.50 |
-| 2 | 5,360 | £18,550.25 | 23.21% | 86.39% | £3.46 |
-| 3 | 3,558 | £12,549.60 | 15.70% | 84.02% | £3.53 |
-| 6 | 1,106 | £7,753.40 | 9.70% | 87.21% | £7.01 |
-| 4 | 1,376 | £5,779.20 | 7.23% | 79.13% | £4.20 |
+| 1 | 10,084 | £35,278.10 | 44.15% | 82.51% | £3.50 |
+| 2 | 5,360 | £18,550.25 | 23.21% | 84.90% | £3.46 |
+| 3 | 3,558 | £12,549.60 | 15.70% | 82.66% | £3.53 |
+| 6 | 1,106 | £7,753.40 | 9.70% | 85.57% | £7.01 |
+| 4 | 1,376 | £5,779.20 | 7.23% | 77.81% | £4.20 |
 
 **Cost of incomplete journeys (R2):** the 594 paid incomplete journeys were each charged the £9.90 maximum fare, **£5,880.60** in total: 7.4% of all fare revenue from under 3% of journeys. Against the average completed fare of about £3.75, passengers were overcharged by about **£3,650.81**, roughly 62% of what incomplete journeys brought in. Touch-out reminders or automatic refunds would improve fairness and customer trust.
 
@@ -222,10 +222,11 @@ To recover the revenue forgone, paid travel would need to rise by about **25%** 
 
 **Near-cap travellers (R4.b):** daily spend clusters between about **£5.60 and £8**, with 5,395 Adult and 1,041 Student card-days in that band, three to four times more than in the £6 band (£4.20–£6.00: 1,457 and 293) or the £10 band (£7.00–£10.00: 1,786 and 487). A cap inside the £6–£8 range therefore has the biggest effect on both travellers and revenue. The bands overlap, so the rows are not added together.
 
-**Recommendation:** an **£8 daily cap** offers the best balance, protecting heavy travellers while forgoing under 9% of revenue. A £6 cap would be better **tested off-peak only**: R1 shows that just 13–21% of each zone's revenue is off-peak, so an off-peak £6 cap puts far less revenue at risk, and extra off-peak passengers cost almost nothing to carry.
+**Recommendation:** an **£8 daily cap** offers the best balance, protecting heavy travellers while forgoing under 9% of revenue. A £6 cap would be better **tested off-peak only**: R1 shows that just 14–22% of each zone's revenue is off-peak, so an off-peak £6 cap puts far less revenue at risk, and extra off-peak passengers cost almost nothing to carry.
 
 **Judgement calls that changed the results:**
 
+- **Bank holidays are off-peak.** 1 January 2026 (New Year's Day) is a bank holiday, when TfL charges off-peak fares, but the source data flagged 286 of that day's journeys as peak. `dim_date` now has an `is_bank_holiday` flag and those journeys are set to off-peak, which lowers the peak share of revenue from 84.5% to 83.0%. Fares in the source data were not changed. The data otherwise treats 1 January as a normal working day; in reality demand would be much lower.
 - **Exclude incomplete journeys from the cap model.** A single £9.90 maximum fare is already above the £6 and £8 caps, so including them overstated the savings. They are analysed separately in R2.
 - **Divide by the right total.** Zone shares in R1 are calculated from the zone totals (`SUM(zonal_rev) OVER ()`), so they add up to 100%.
 - **Count card-days, not people.** R4 works at the level of one card on one day, because a cap applies per day; one regular commuter can appear on many days.
