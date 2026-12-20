@@ -244,3 +244,192 @@ SELECT line_name,
             AS DECIMAL(6,2)) AS pct_change_vs_prev_month
 FROM per_day
 ORDER BY line_name, month_no;
+
+/* ==================================================================
+   REVENUE (asked by the Finance team)
+   ================================================================== */
+
+/* ------------------------------------------------------------------
+   R1  Revenue by entry zone
+   Question : How much fare revenue does each entry zone bring in, and
+              how much of it comes from peak journeys?
+   Tables   : dw.fact_journey, dw.dim_station
+   Notes    : zone shares are calculated from the zone totals
+              (SUM(...) OVER ()), so they add up to 100%. NULLIF avoids
+              dividing by zero.
+------------------------------------------------------------------- */
+with zone_details as (
+    select s.zone as st_zone,
+           count(*) as journeys,
+           sum(j.fare) as zonal_rev,
+           sum(case when j.is_peak = 1 then j.fare else 0 end) as peak_rev
+    from dw.fact_journey j
+    join dw.dim_station s on j.entry_station_id = s.station_id
+    group by s.zone
+)
+select st_zone,
+       journeys,
+       zonal_rev,
+       cast(zonal_rev * 100.0 / sum(zonal_rev) over () as decimal(5,2)) as zonal_pct,
+       peak_rev,
+       cast(peak_rev * 100.0 / nullif(zonal_rev, 0) as decimal(5,2)) as peak_pct,
+       cast(zonal_rev / nullif(journeys, 0) as decimal(6,2)) as avg_fare
+from zone_details
+order by zonal_rev desc;
+
+/* Finding: Zone 1 brings in 44.15% of fare revenue (£35,278.10) and
+   Zones 1-3 together 83%. 79-87% of each zone's revenue is from peak
+   journeys. Zone 6 fares average £7.01, twice Zones 1-3 (about £3.50),
+   so Zone 6 brings in 9.70% of revenue from 5% of journeys. */
+
+
+/* ------------------------------------------------------------------
+   R2  Cost of incomplete journeys
+   Question : How much revenue comes from incomplete journeys charged
+              the maximum fare, and how much could passengers claim back?
+   Tables   : dw.fact_journey
+   Notes    : ASSUMPTION. A passenger could claim back the difference
+              between the charge and the average fare of a completed,
+              paid journey. Free card types are charged £0, so only paid
+              incomplete journeys are compared.
+------------------------------------------------------------------- */
+with incomplete_journey_details as (
+    select count(*) as incomplete_journeys,
+           sum(fare) as rev_incomplete_journey,
+           sum(case when fare > 0 then 1 else 0 end) as incomplete_payments
+    from dw.fact_journey
+    where entry_station_id is not null
+      and exit_station_id is null
+),
+avg_fare_completed_journeys as (
+    select avg(fare) as avg_fare
+    from dw.fact_journey
+    where exit_station_id is not null
+      and fare > 0
+)
+select incomplete_journeys,
+       rev_incomplete_journey,
+       incomplete_payments,
+       cast(rev_incomplete_journey - (incomplete_payments * avg_fare) as decimal(12,2)) as claimable_amount
+from incomplete_journey_details
+cross join avg_fare_completed_journeys;
+
+/* Finding: 594 paid incomplete journeys were charged the £9.90 maximum
+   fare, £5,880.60 in total (7.4% of fare revenue from under 3% of
+   journeys). Against the average completed fare of about £3.75,
+   passengers were overcharged by about £3,650.81. */
+
+
+/* ------------------------------------------------------------------
+   R3  Card types and free travel
+   Question : What share of journeys and of revenue comes from each card
+              type, and how many journeys are free?
+   Tables   : dw.fact_journey, dw.dim_card
+   Notes    : average fares include incomplete-journey maximum fares.
+------------------------------------------------------------------- */
+select c.card_type,
+       count(*)                                                              as journeys,
+       sum(case when j.fare > 0 then 1 else 0 end)                           as paid_journeys,
+       sum(case when j.fare = 0 then 1 else 0 end)                           as free_journeys,
+       cast(count(*) * 100.0 / sum(count(*)) over () as decimal(5,2))        as pct_of_journeys,
+       cast(sum(j.fare) as decimal(12,2))                                    as revenue,
+       cast(sum(j.fare) * 100.0 / sum(sum(j.fare)) over () as decimal(5,2))  as pct_of_revenue,
+       cast(avg(j.fare) as decimal(6,2))                                     as avg_fare
+from dw.fact_journey j
+join dw.dim_card c on j.card_id = c.card_id
+group by c.card_type
+order by revenue desc;
+
+/* Finding: Adult cards make 79.25% of journeys and bring in 83.69% of
+   revenue; Student cards 15.31% and 16.31%. 1,169 journeys (5.44%) are
+   free (Child 371, Freedom Pass 798). Adult and Student average fares
+   are almost identical (£3.93 vs £3.96): the data has no student discount. */
+
+
+/* ------------------------------------------------------------------
+   R4.a  Daily fare cap scenarios
+   Question : If no passenger paid more than a fixed amount per day
+              (£6, £8 or £10), how much would passengers save, and which
+              card types would benefit most?
+   Tables   : dw.fact_journey, dw.dim_card
+   Notes    : ASSUMPTION. The data has no fare cap, so three example caps
+              are tested. Free card types (Freedom Pass, Child) are
+              excluded. Incomplete journeys are excluded, because a single
+              £9.90 maximum fare is already above the £6 and £8 caps and
+              would overstate the savings. Travel day = calendar date.
+              The model is static: it assumes travel does not change
+              with the cap.
+------------------------------------------------------------------- */
+with daily_journey_details as (
+    select j.card_id,
+           c.card_type,
+           cast(j.entry_time as date) as travel_date,
+           sum(j.fare) as daily_spend
+    from dw.fact_journey j
+    join dw.dim_card c on j.card_id = c.card_id
+    where c.card_type not in ('Freedom Pass', 'Child')
+      and j.exit_station_id is not null
+    group by j.card_id, c.card_type, cast(j.entry_time as date)
+),
+daily_caps as (
+    select cap from (values (6.00), (8.00), (10.00)) v(cap)
+),
+savings as (
+    select d.card_id, d.travel_date, d.daily_spend, d.card_type, dc.cap,
+           case when d.daily_spend > dc.cap then d.daily_spend - dc.cap else 0 end as saving
+    from daily_journey_details d
+    cross join daily_caps dc
+)
+select cap,
+       card_type,
+       count(*) as card_days,
+       sum(case when saving > 0 then 1 else 0 end) as card_days_capped,
+       cast(sum(case when saving > 0 then 1 else 0 end) * 100.0 / nullif(count(*), 0) as decimal(6,2)) as capped_pct,
+       cast(sum(saving) as decimal(12,2)) as total_saving,
+       cast(sum(saving) / nullif(sum(case when saving > 0 then 1 else 0 end), 0) as decimal(6,2)) as avg_capped_saving,
+       cast(sum(saving) * 100.0 / nullif(sum(daily_spend), 0) as decimal(6,2)) as rev_lost_pct
+from savings
+group by cap, card_type
+order by cap, card_type;
+
+/* Finding: a £6 cap would cap 55% of Adult and 60% of Student card-days
+   and forgo about 20% of revenue (average saving only £2.25). An £8 cap
+   caps about 1 in 10 Adult days and forgoes under 9%. Break-even needs
+   about +25% paid travel at £6, +9% at £8, +6% at £10. */
+
+
+/* ------------------------------------------------------------------
+   R4.b  Near-cap travellers
+   Question : How many travel days sit just below each cap (70-100% of
+              the cap)? These are the travellers most likely to travel
+              more if the cap were lowered.
+   Tables   : dw.fact_journey, dw.dim_card
+   Notes    : same exclusions as R4.a. Counts card-days, not people. The
+              bands overlap, so rows should not be added together.
+------------------------------------------------------------------- */
+with daily_journey_details as (
+    select j.card_id,
+           c.card_type,
+           cast(j.entry_time as date) as travel_date,
+           sum(j.fare) as daily_spend
+    from dw.fact_journey j
+    join dw.dim_card c on j.card_id = c.card_id
+    where c.card_type not in ('Freedom Pass', 'Child')
+      and j.exit_station_id is not null
+    group by j.card_id, c.card_type, cast(j.entry_time as date)
+),
+daily_caps as (
+    select cap from (values (6.00), (8.00), (10.00)) v(cap)
+)
+select dc.cap,
+       d.card_type,
+       sum(case when d.daily_spend between dc.cap * 0.7 and dc.cap then 1 else 0 end) as near_cap_days
+from daily_journey_details d
+cross join daily_caps dc
+group by dc.cap, d.card_type
+order by d.card_type, dc.cap;
+
+/* Finding: daily spend clusters between about £5.60 and £8 (5,395 Adult
+   and 1,041 Student card-days), three to four times more than the other
+   bands. Recommendation: an £8 cap balances customer benefit and
+   revenue; test a £6 cap off-peak only, where 13-21% of revenue sits. */
