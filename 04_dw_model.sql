@@ -1,6 +1,6 @@
 /*
 =====================================================================
- TfL Transport Analysis | 04_warehouse.sql                (Phase 4)
+ TfL Transport Analysis | 04_dw_model.sql                (Phase 4)
 ---------------------------------------------------------------------
  Purpose : Turn the clean stg tables into a star schema in the dw
            schema, ready for analysis (Phase 5) and Tableau (Phase 7).
