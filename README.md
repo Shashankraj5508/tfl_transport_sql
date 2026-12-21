@@ -35,7 +35,7 @@ raw (as loaded)  →  stg (cleaned)  →  dw (star schema)  →  Tableau
 | 2. Data quality audit | `02_data_quality.sql` | ✅ Done |
 | 3. Cleaning and staging | `03_staging.sql` | ✅ Done |
 | 4. Star schema | `04_dw_model.sql` | ✅ Done |
-| 5. Business analysis | `05_analysis.sql` | 🟡 Demand, revenue and customers done; service next |
+| 5. Business analysis | `05_analysis.sql` | ✅ Done |
 | 6. Pipeline and performance | `06_pipeline.sql` | ⬜ |
 | 7. Tableau dashboard | link to follow | ⬜ |
 | 8. Findings and write-up | this README | ⬜ |
@@ -132,7 +132,7 @@ Eighteen business questions in four themes, each answered on the `dw` star schem
 | Demand | Planning team | D1–D5 | ✅ Done |
 | Revenue | Finance team | R1–R4 | ✅ Done |
 | Customers | Customer and marketing team | C1–C4 | ✅ Done |
-| Service performance | Operations team | S1–S5 | ⬜ |
+| Service performance | Operations team | S1–S5 | ✅ Done |
 
 ### Demand: where and when do people travel?
 
@@ -281,6 +281,81 @@ Commuters (peak travel on 26 or more weekdays, about 2 days a week) average **10
 - **Include incomplete journeys in revenue.** C4 includes their maximum fares because they were charged, so its totals reconcile with R1 and R3 (£79,910.55 from 21,484 journeys). They stay excluded where a completed trip is needed (D4 routes, R4 cap model, journey times).
 - **Calendar-day streaks.** C3 counts consecutive calendar days, which caps weekday-only commuters at 5 days. A working-day version would measure commuter consistency more directly and is a possible extension.
 
+### Service performance: how reliable is each line?
+
+| # | Question | Technique |
+|---|---|---|
+| S1 | What percentage of trains on each line run on time, month by month, and how do the lines rank? | Conditional aggregation; `RANK() OVER (PARTITION BY month ...)` |
+| S2 | For each line, what is the on-time % on normal service compared with during disruptions? Which lines are unreliable every day, and which only when something goes wrong? | Conditional `SUM` and `AVG` in one pass; network average via `CROSS JOIN`; rule-based labels with `CASE` |
+| S3 | What are the median and 90th-percentile delays on each line, at peak and off-peak? | `PERCENTILE_CONT ... WITHIN GROUP ... OVER (PARTITION BY ...)` with `SELECT DISTINCT` |
+| S4 | Which disruption causes cost the most minutes in total, and on which lines? | `NOT EXISTS` to drop the contained DQ5 disruption; cause totals with `SUM() OVER` in a separate step; `DENSE_RANK` |
+| S5 | When a line is disrupted, do fewer people travel on it compared with the same weekday and hour one week earlier? | Disruptions expanded to hours with a `VALUES` hours table; baseline matched with `DATEADD(day, -7, ...)`; `LEFT JOIN` + `COALESCE` for empty hours; `ROLLUP` for the total |
+
+On time means no more than 2 minutes late (`is_late_2min = 0`). Every line runs the same timetable, 36 trains a day.
+
+**On-time performance (S1):** the ranking is **identical in all three months**, so reliability is a lasting feature of each line, not a monthly swing. About half of District's trains are more than 2 minutes late.
+
+| Line | January | February | March | Rank |
+|---|---|---|---|---|
+| Elizabeth line | 93.46% | 93.65% | 95.61% | 1 |
+| Victoria | 88.71% | 91.37% | 88.53% | 2 |
+| Jubilee | 83.78% | 84.03% | 81.18% | 3 |
+| DLR | 79.48% | 76.19% | 77.15% | 4 |
+| Northern | 68.64% | 68.15% | 67.65% | 5 |
+| Central | 55.38% | 57.94% | 56.36% | 6 |
+| District | 50.99% | 46.63% | 50.99% | 7 |
+
+**Normal days vs disruptions (S2):** on normal days **District, Central and Northern are below the 75% line average**, so they are unreliable every day; the other four run well until something goes wrong. During a disruption **no train on any line runs on time** (all 306 disrupted trains are more than 2 minutes late), and every line suffers about the same: trains run **15–19 minutes later** than normal. The gap between lines therefore comes from **everyday running, not incident response**.
+
+| Line | Normal on-time % | Normal avg delay (min) | Disrupted trains | Disrupted avg delay (min) | Extra delay (min) | Type |
+|---|---|---|---|---|---|---|
+| District | 51.23% | 2.88 | 101 | 19.02 | +16.14 | Unreliable every day |
+| Central | 57.56% | 2.40 | 59 | 19.02 | +16.62 | Unreliable every day |
+| Northern | 68.74% | 1.74 | 28 | 17.78 | +16.04 | Unreliable every day |
+| DLR | 78.63% | 1.30 | 40 | 18.09 | +16.79 | Reliable except during disruptions |
+| Jubilee | 83.61% | 1.09 | 25 | 16.45 | +15.36 | Reliable except during disruptions |
+| Victoria | 90.34% | 0.85 | 31 | 19.40 | +18.55 | Reliable except during disruptions |
+| Elizabeth line | 94.90% | 0.66 | 22 | 18.42 | +17.76 | Reliable except during disruptions |
+
+**Typical and worst delays (S3):** **peak is worse than off-peak on every line**, in the same order as S1. District's peak median is **2.58 minutes**, so more than half its peak trains are late, and its 90th percentile is **9.56 minutes**: 1 peak train in 10 is nearly 10 minutes late.
+
+| Line | Peak median | Peak 90th pct | Off-peak median | Off-peak 90th pct |
+|---|---|---|---|---|
+| District | 2.58 | 9.56 | 1.88 | 7.17 |
+| Central | 2.05 | 7.59 | 1.62 | 5.50 |
+| Northern | 1.49 | 5.22 | 1.12 | 3.82 |
+| DLR | 1.15 | 4.20 | 0.83 | 3.00 |
+| Jubilee | 0.95 | 3.29 | 0.71 | 2.48 |
+| Victoria | 0.70 | 2.61 | 0.53 | 1.88 |
+| Elizabeth line | 0.62 | 2.08 | 0.42 | 1.35 |
+
+Delays in minutes; 756 peak and 2,484 off-peak trains per line.
+
+**Disruption minutes (S4):** 74 disruptions cost **9,260 minutes**. Planned engineering works cost the most, 1,607 of them in 3 long District closures. **Signal failures are the biggest unplanned cause** (30% of the 6,735 unplanned minutes) and the only cause on all 7 lines. **By line, District loses 3,091 minutes, a third of the total, and Central 1,931**: the same two lines that are least punctual in S1.
+
+| Cause | Disruptions | Minutes | % of minutes | Worst line (minutes) |
+|---|---|---|---|---|
+| Planned engineering works | 5 | 2,525 | 27.27% | District (1,607) |
+| Signal failure | 23 | 2,021 | 21.83% | Central (434) |
+| Train fault | 13 | 1,387 | 14.98% | Central (457) |
+| Customer incident | 13 | 1,333 | 14.40% | Central (467) |
+| Weather | 6 | 749 | 8.09% | District (358) |
+| Track fault | 9 | 642 | 6.93% | Northern (176) |
+| Staff shortage | 5 | 603 | 6.51% | District (281) |
+
+**Effect on demand (S5):** across 160 disrupted hours, **333 journeys** were made against **339** in the same hours a week earlier, **−1.8%**. Disruptions do not measurably reduce demand: passengers still travel, they just arrive late (S2). Per-line figures swing from −57% (DLR, 3 vs 7 journeys) to +38% (Elizabeth line, 22 vs 16), but with 2–3 journeys per line per hour they are noise; only the all-lines figure is reliable.
+
+**Recommendation:** District and Central are the priority. They are least punctual every month, unreliable on normal days, worst on typical and worst-case delays, and lose the most disruption minutes. Because disruptions add a similar 15–19 minutes on every line, the gain comes from improving their everyday running; across the network, signal failures are the unplanned cause worth investing in.
+
+**Judgement calls that changed the results:**
+
+- **Bank holiday is off-peak.** 1 January trains in `fact_service` were still flagged peak (84 trains); they were corrected with the `is_bank_holiday` flag, giving 756 peak and 2,484 off-peak trains per line in S3.
+- **Measure disruptions by delay, not on-time %.** Every disrupted train is late, so the on-time gap only repeated the normal %. S2 compares average delay instead.
+- **Judge lines against the network.** "Unreliable every day" means below the 75% line average on normal days, not a fixed target.
+- **Keep early trains.** Negative delays stay in S3's percentiles; an early train is on time or better.
+- **Count overlapping disruption time once.** Disruption 60 lies inside 66 (DQ5), so the District signal failure counts 54 minutes, not 77, and 74 disruptions are counted. The same rule is used in S5.
+- **Compare like with like.** S5 matches each disrupted hour to the same line, weekday and hour a week earlier, and drops baselines that were disrupted, a bank holiday, or before the data starts. Whole hours are used, which dilutes the effect, so the −1.8% is a conservative estimate.
+
 ## How to run
 
 Run the scripts in order in SQL Server Management Studio (or with `sqlcmd`):
@@ -301,4 +376,4 @@ sqlcmd -S localhost\SQLEXPRESS -E -i 01_load_raw.sql
 
 Microsoft SQL Server (T-SQL), SQL Server Management Studio, Tableau Public.
 
-**SQL techniques so far:** CTEs (including recursive), window functions (`LAG`, `ROW_NUMBER`, `DENSE_RANK`, `RANK`, running totals with `ROWS UNBOUNDED PRECEDING`), time bucketing with `TIMEFROMPARTS`, conditional aggregation, self-joins, anti-joins (`LEFT JOIN … IS NULL`, `NOT EXISTS`), time-range joins for overlapping intervals, `CROSS APPLY` / `OUTER APPLY`, scenario modelling with `CROSS JOIN` and `VALUES` table constructors, `NULLIF` for safe division, gaps and islands (date minus `ROW_NUMBER()`), cohort retention flags with `MAX(CASE ...)`, schemas, primary and foreign keys, views, and row-count reconciliation.
+**SQL techniques so far:** CTEs (including recursive), window functions (`LAG`, `ROW_NUMBER`, `DENSE_RANK`, `RANK`, running totals with `ROWS UNBOUNDED PRECEDING`), time bucketing with `TIMEFROMPARTS`, conditional aggregation, self-joins, anti-joins (`LEFT JOIN … IS NULL`, `NOT EXISTS`), time-range joins for overlapping intervals, `CROSS APPLY` / `OUTER APPLY`, scenario modelling with `CROSS JOIN` and `VALUES` table constructors, `NULLIF` for safe division, gaps and islands (date minus `ROW_NUMBER()`), cohort retention flags with `MAX(CASE ...)`, percentiles with `PERCENTILE_CONT`, `GROUP BY ROLLUP` for totals, schemas, primary and foreign keys, views, and row-count reconciliation.
