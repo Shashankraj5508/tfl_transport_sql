@@ -23,7 +23,10 @@
      depend on the server's language setting (DATENAME does).
    - Foreign keys on every fact table: a fact row cannot point to a
      station, line, card or date that does not exist.
-   - Peak = weekdays 06:30-09:30 and 16:00-19:00 (same rule as stg).
+   - Peak = weekdays 06:30-09:30 and 16:00-19:00, except bank
+     holidays, which are off-peak (TfL charges off-peak fares all day).
+     stg.journeys does not know about bank holidays, so is_peak is
+     corrected here using dim_date.is_bank_holiday.
    - is_disrupted = 1 when a service or journey falls inside a
      disruption on the same line (start <= time < end). EXISTS counts
      a row once even when two disruptions overlap (DQ5).
@@ -44,7 +47,8 @@ GO
    1. DIM_DATE: one row per calendar day
    Range = first to last date found in journeys, service and
    disruptions, so every fact row has a matching date.
-   Expected: 90 rows (1 Jan - 31 Mar 2026)
+   Expected: 90 rows (1 Jan - 31 Mar 2026), 1 bank holiday (1 Jan).
+   The list covers all of 2026, so later months load correctly.
 ------------------------------------------------------------------- */
 CREATE TABLE dw.dim_date (
     date_key      INT          PRIMARY KEY,   -- YYYYMMDD
@@ -57,7 +61,8 @@ CREATE TABLE dw.dim_date (
     month_no      TINYINT      NOT NULL,
     month_name    VARCHAR(10)  NOT NULL,
     quarter_no    TINYINT      NOT NULL,
-    year_no       SMALLINT     NOT NULL
+    year_no       SMALLINT     NOT NULL,
+    is_bank_holiday BIT        NOT NULL DEFAULT 0   -- England and Wales bank holidays
 );
 GO
 
@@ -82,7 +87,7 @@ WITH dates AS (
     WHERE d < @end_date                     -- stop at the last day
 )
 INSERT INTO dw.dim_date (date_key, full_date, day_of_month, weekday_no, day_name, is_weekend,
-                         week_start, month_no, month_name, quarter_no, year_no)
+                         week_start, month_no, month_name, quarter_no, year_no, is_bank_holiday)
 SELECT YEAR(d) * 10000 + MONTH(d) * 100 + DAY(d),
        d,
        DAY(d),
@@ -95,7 +100,16 @@ SELECT YEAR(d) * 10000 + MONTH(d) * 100 + DAY(d),
        CHOOSE(MONTH(d), 'January', 'February', 'March', 'April', 'May', 'June', 'July',
                         'August', 'September', 'October', 'November', 'December'),
        DATEPART(QUARTER, d),
-       YEAR(d)
+       YEAR(d),
+       CASE WHEN d IN ('2026-01-01',   -- New Year's Day
+                       '2026-04-03',   -- Good Friday
+                       '2026-04-06',   -- Easter Monday
+                       '2026-05-04',   -- Early May bank holiday
+                       '2026-05-25',   -- Spring bank holiday
+                       '2026-08-31',   -- Summer bank holiday
+                       '2026-12-25',   -- Christmas Day
+                       '2026-12-28')   -- Boxing Day (substitute, 26 Dec is a Saturday)
+            THEN 1 ELSE 0 END
 FROM dates
 CROSS APPLY (
     -- 1 Jan 1900 was a Monday, so this gives 0 = Monday ... 6 = Sunday
@@ -164,7 +178,9 @@ GO
 
 /* ------------------------------------------------------------------
    4. FACT_JOURNEY: one row per journey (grain = journey)
-   Expected: 21,484 rows, of which 634 incomplete
+   is_peak from stg is switched off on bank holidays.
+   Expected: 21,484 rows, of which 634 incomplete; 286 journeys on
+   1 January moved from peak to off-peak
 ------------------------------------------------------------------- */
 CREATE TABLE dw.fact_journey (
     journey_id        INT           PRIMARY KEY,
@@ -195,7 +211,7 @@ SELECT j.journey_id,
        j.entry_time,
        j.exit_time,
        j.hour_of_day,
-       j.is_peak,
+       CASE WHEN j.is_peak = 1 AND d.is_bank_holiday = 0 THEN 1 ELSE 0 END,  -- bank holidays are off-peak
        j.duration_min,
        j.fare,
        j.is_incomplete,
@@ -212,7 +228,8 @@ GO
 
 /* ------------------------------------------------------------------
    5. FACT_SERVICE: one row per scheduled service (grain = service)
-   is_peak uses the same rule as journeys, on the scheduled time.
+   is_peak uses the same rule as journeys, on the scheduled time,
+   and is 0 on bank holidays (84 trains on 1 January).
    is_disrupted: scheduled inside a disruption on the same line.
    Expected: 22,680 rows
 ------------------------------------------------------------------- */
@@ -241,6 +258,7 @@ SELECT s.service_id,
        s.actual_time,
        DATEPART(HOUR, s.scheduled_time),
        CASE WHEN d.weekday_no < 5
+             AND d.is_bank_holiday = 0                       -- bank holidays are off-peak
              AND (   (x.sched_clock >= '06:30' AND x.sched_clock < '09:30')
                   OR (x.sched_clock >= '16:00' AND x.sched_clock < '19:00'))
             THEN 1 ELSE 0 END,
@@ -300,6 +318,7 @@ SELECT f.journey_id,
        d.day_name,
        d.is_weekend,
        d.month_name,
+       d.is_bank_holiday,
        f.hour_of_day,
        f.is_peak,
        c.card_type,
@@ -356,6 +375,19 @@ SELECT 'fact_journey',
        COUNT(*),
        CAST(SUM(CAST(is_disrupted AS INT)) * 100.0 / COUNT(*) AS DECIMAL(5,2))
 FROM dw.fact_journey;
+
+-- No peak journeys or services on a bank holiday
+SELECT 'fact_journey' AS fact_table,
+       SUM(CAST(f.is_peak AS INT)) AS peak_rows_on_bank_holidays
+FROM dw.fact_journey f
+JOIN dw.dim_date d ON d.date_key = f.date_key
+WHERE d.is_bank_holiday = 1
+UNION ALL
+SELECT 'fact_service',
+       SUM(CAST(f.is_peak AS INT))
+FROM dw.fact_service f
+JOIN dw.dim_date d ON d.date_key = f.date_key
+WHERE d.is_bank_holiday = 1;
 GO
 
 /* Expected
@@ -363,4 +395,6 @@ GO
    fact_journey 21,484 | fact_service 22,680 | fact_disruption 75
    view_rows = fact_rows = 21,484
    disrupted: fact_service 306 of 22,680 (1.35%)
-              fact_journey 259 of 21,484 (1.21%) */
+              fact_journey 259 of 21,484 (1.21%)
+   peak rows on bank holidays: 0 in both fact tables
+   (339 journeys and 252 services on 1 January, all off-peak) */
