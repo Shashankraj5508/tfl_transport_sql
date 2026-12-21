@@ -433,3 +433,261 @@ order by d.card_type, dc.cap;
    and 1,041 Student card-days), three to four times more than the other
    bands. Recommendation: an £8 cap balances customer benefit and
    revenue; test a £6 cap off-peak only, where 14-22% of revenue sits. */
+
+/* ==================================================================
+   CUSTOMERS (asked by the Customer and marketing team)
+   ================================================================== */
+
+/* ------------------------------------------------------------------
+   C1  Customer segments
+   Question : How many cards behave like commuters, occasional
+              travellers or weekend-only travellers, and how much of
+              total travel does each group make?
+   Tables   : dw.dim_card, dw.fact_journey, dw.dim_date
+   Notes    : ASSUMPTION. Segments are assigned in this order:
+              No travel    = card with no journeys in the period
+              Weekend-only = every travel day is a weekend day
+              Commuter     = travels in the peak on 26 or more weekdays
+                             (about 2 days a week over 13 weeks)
+              Occasional   = everyone else who travelled
+              The weekday condition is applied explicitly rather than
+              relying on how is_peak was built. Cards with no journeys
+              are kept so all 450 cards are counted. Free card types
+              are included, with £0 revenue.
+------------------------------------------------------------------- */
+with card_activity as (                 -- one row per card
+    select c.card_id,
+           count(j.journey_id)                                                            as journeys,
+           count(distinct j.date_key)                                                     as travel_days,
+           count(distinct case when j.is_peak = 1 and d.is_weekend = 0 then j.date_key end) as peak_weekday_days,
+           count(distinct case when d.is_weekend = 1 then j.date_key end)                 as weekend_days,
+           sum(isnull(j.fare, 0))                                                         as revenue
+    from dw.dim_card c
+    left join dw.fact_journey j on c.card_id = j.card_id
+    left join dw.dim_date d     on j.date_key = d.date_key
+    group by c.card_id
+),
+segments as (                           -- assign each card to one segment
+    select *,
+           case when travel_days = 0            then 'No travel'
+                when weekend_days = travel_days then 'Weekend-only'
+                when peak_weekday_days >= 26    then 'Commuter'
+                else 'Occasional'
+           end as segment
+    from card_activity
+)
+select segment,
+       count(*)                                                                            as cards,
+       cast(count(*) * 100.0 / sum(count(*)) over () as decimal(5,2))                      as pct_of_cards,
+       sum(journeys)                                                                       as journeys,
+       cast(sum(journeys) * 100.0 / nullif(sum(sum(journeys)) over (), 0) as decimal(5,2)) as pct_of_journeys,
+       cast(sum(journeys) * 1.0 / nullif(count(*), 0) as decimal(6,1))                     as avg_journeys_per_card,
+       cast(sum(revenue) * 100.0 / nullif(sum(sum(revenue)) over (), 0) as decimal(5,2))   as pct_of_revenue
+from segments
+group by segment
+order by journeys desc;
+
+/* Finding: all 450 cards travelled at least once. 153 commuters (34% of
+   cards) make 77.05% of journeys and bring in 83.88% of revenue, averaging
+   108 journeys each in the quarter. 296 occasional travellers (66% of
+   cards) make 22.93% of journeys (17 each). Only 1 card is weekend-only
+   (4 journeys). A third of the customers drive three-quarters of travel. */
+
+
+/* ------------------------------------------------------------------
+   C2  Commuter retention
+   Question : Of the cards that travelled on 15 or more days in January,
+              how many still travelled on 15 or more days in February
+              and in March?
+   Tables   : dw.fact_journey
+   Notes    : ASSUMPTION. Commuter in a month = travelled on 15 or more
+              days that month (February has 28 days, so 15 days is a
+              slightly higher bar). New = commuter for the first time
+              that month. Returned = January commuter who dropped off in
+              February and came back in March. Data covers 2026 only, so
+              month(entry_time) identifies each month.
+              Check: retained_mar = retained_all_three + returned_in_mar.
+------------------------------------------------------------------- */
+with commuter_months as (               -- months in which a card travelled on 15+ days
+    select card_id,
+           month(entry_time) as month_no
+    from dw.fact_journey
+    group by card_id, month(entry_time)
+    having count(distinct date_key) >= 15
+),
+card_flags as (                         -- one row per card: commuter in each month? (1 = yes)
+    select card_id,
+           max(case when month_no = 1 then 1 else 0 end) as jan,
+           max(case when month_no = 2 then 1 else 0 end) as feb,
+           max(case when month_no = 3 then 1 else 0 end) as mar
+    from commuter_months
+    group by card_id
+),
+summary as (                            -- count each group once
+    select sum(jan)                                                          as jan_commuters,
+           sum(case when jan = 1 and feb = 1             then 1 else 0 end) as retained_feb,
+           sum(case when jan = 1 and mar = 1             then 1 else 0 end) as retained_mar,
+           sum(case when jan = 1 and feb = 1 and mar = 1 then 1 else 0 end) as retained_all_three,
+           sum(case when jan = 1 and feb = 0 and mar = 1 then 1 else 0 end) as returned_in_mar,
+           sum(case when jan = 0 and feb = 1             then 1 else 0 end) as new_in_feb,
+           sum(case when jan = 0 and feb = 0 and mar = 1 then 1 else 0 end) as new_in_mar
+    from card_flags
+)
+select jan_commuters,
+       retained_feb,
+       retained_mar,
+       retained_all_three,
+       returned_in_mar,
+       new_in_feb,
+       new_in_mar,
+       cast(retained_feb       * 100.0 / nullif(jan_commuters, 0) as decimal(5,2)) as ret_feb_pct,
+       cast(retained_mar       * 100.0 / nullif(jan_commuters, 0) as decimal(5,2)) as ret_mar_pct,
+       cast(retained_all_three * 100.0 / nullif(jan_commuters, 0) as decimal(5,2)) as ret_all_three_pct
+from summary;
+
+/* Finding: of 154 January commuters, 103 (66.88%) were still commuters
+   in February and 107 (69.48%) in March; 102 (66.23%) stayed all three
+   months. About a third dropped below 15 travel days in February and only
+   5 came back in March, while almost no new commuters appeared (1 in
+   February, 0 in March). The fall is a lasting change in habits, not a
+   short dip, which supports the hybrid-working explanation for D5's 13%
+   drop in journeys. Check: 107 = 102 + 5. */
+
+--- First version: same results, with each count written out again for
+--- every percentage. Refactored above to count each group once in a
+--- summary step.
+with card_details as (
+    select card_id,
+           month(entry_time) as months,
+           count(distinct date_key) as travel_days
+    from dw.fact_journey
+    group by card_id, month(entry_time)
+    having count(distinct date_key) >= 15
+),
+cte as (
+    select card_id,
+           max(case when months = 1 then 1 else 0 end) as Jan,
+           max(case when months = 2 then 1 else 0 end) as Feb,
+           max(case when months = 3 then 1 else 0 end) as Mar
+    from card_details
+    group by card_id
+)
+select sum(Jan) as jan_commuters,
+       sum(case when Jan = 0 and Feb = 1 then 1 else 0 end)             as new_in_feb,
+       sum(case when Jan = 1 and Feb = 1 then 1 else 0 end)             as retained_Feb,
+       sum(case when Jan = 0 and Feb = 0 and Mar = 1 then 1 else 0 end) as new_in_mar,
+       sum(case when Jan = 1 and Mar = 1 then 1 else 0 end)             as retained_Mar,
+       sum(case when Jan = 1 and Feb = 0 and Mar = 1 then 1 else 0 end) as returned_in_mar,
+       sum(case when Jan = 1 and Feb = 1 and Mar = 1 then 1 else 0 end) as retained_all_three,
+       cast(sum(case when Jan = 1 and Feb = 1 then 1 else 0 end) * 100.0
+            / nullif(sum(Jan), 0) as decimal(5,2))                      as ret_JF_pct,
+       cast(sum(case when Jan = 1 and Mar = 1 then 1 else 0 end) * 100.0
+            / nullif(sum(Jan), 0) as decimal(5,2))                      as ret_JM_pct,
+       cast(sum(case when Jan = 1 and Feb = 1 and Mar = 1 then 1 else 0 end) * 100.0
+            / nullif(sum(Jan), 0) as decimal(5,2))                      as ret_JFM_pct
+from cte;
+
+
+/* ------------------------------------------------------------------
+   C3  Longest travel streak
+   Question : What is the longest run of consecutive days each card
+              travelled, and which cards travel most consistently?
+   Tables   : dw.fact_journey
+   Notes    : gaps-and-islands using date - ROW_NUMBER(): within a run of
+              consecutive days the date and the row number both rise by
+              one, so their difference is constant and identifies the
+              streak. Several journeys on one day count as one travel day.
+              Calendar days are used, so a weekend without travel ends a
+              streak; a weekday-only commuter's streak is capped at about
+              5 days. times_achieved = how many streaks of that length the
+              card had; ties show the latest one.
+------------------------------------------------------------------- */
+with travel_days as (                   -- one row per card per travel day
+    select card_id,
+           cast(entry_time as date) as travel_date
+    from dw.fact_journey
+    group by card_id, cast(entry_time as date)
+),
+streaks as (                            -- every streak: consecutive days share a streak_key
+    select card_id,
+           min(travel_date) as streak_start,
+           max(travel_date) as streak_end,
+           count(*)         as streak_days
+    from (
+        select card_id,
+               travel_date,
+               dateadd(day, -row_number() over (partition by card_id order by travel_date),
+                       travel_date) as streak_key
+        from travel_days
+    ) a
+    group by card_id, streak_key
+),
+best as (                               -- each card's longest streak
+    select *,
+           count(*)     over (partition by card_id, streak_days)                              as times_achieved,
+           row_number() over (partition by card_id order by streak_days desc, streak_end desc) as rn
+    from streaks
+)
+select card_id,
+       streak_days  as longest_streak_days,
+       times_achieved,
+       streak_start as latest_streak_start,
+       streak_end   as latest_streak_end
+from best
+where rn = 1
+order by longest_streak_days desc, times_achieved desc, card_id;
+
+/* Finding: the longest streak is 12 days (cards 8, 363 and 450): each
+   ran Monday to Friday of two working weeks, including the weekend in
+   between. Most commuters' best streak is 6 days, Sunday to Friday, and
+   the most consistent cards (137, 181 and 345) reached that 6-day streak
+   5 times. Streaks of 9 days for cards 352 and 369 start on 1 January, a
+   bank holiday. Because calendar days are used, weekday-only commuters
+   cannot exceed 5 days, so long streaks mark people who also travel at
+   weekends. */
+
+
+/* ------------------------------------------------------------------
+   C4  Revenue by payment type and month
+   Question : How much fare revenue does each payment type bring in each
+              month, and how is the mix changing?
+   Tables   : dw.fact_journey, dw.dim_card, dw.dim_date
+   Notes    : incomplete journeys are included, because their maximum
+              fares were charged, so totals match R1 and R3. Free card
+              types appear with £0. Month-on-month change compares
+              monthly totals; February has 3 fewer days than January and
+              March, which accounts for part of its fall. January's
+              change is NULL (no previous month).
+------------------------------------------------------------------- */
+with monthly as (                       -- journeys and revenue per payment type per month
+    select c.payment_type,
+           d.month_no,
+           d.month_name,
+           count(*)    as journeys,
+           sum(j.fare) as revenue
+    from dw.fact_journey j
+    join dw.dim_card c on j.card_id  = c.card_id
+    join dw.dim_date d on j.date_key = d.date_key
+    group by c.payment_type, d.month_no, d.month_name
+)
+select month_name,
+       payment_type,
+       journeys,
+       cast(revenue as decimal(12,2))                                     as revenue,
+       cast(sum(revenue) over (partition by month_no) as decimal(12,2))   as monthly_rev,
+       cast(revenue * 100.0 / nullif(sum(revenue) over (partition by month_no), 0)
+            as decimal(5,2))                                              as pct_of_month_revenue,
+       cast((revenue - lag(revenue) over (partition by payment_type order by month_no)) * 100.0
+            / nullif(lag(revenue) over (partition by payment_type order by month_no), 0)
+            as decimal(6,2))                                              as pct_change_vs_prev_month
+from monthly
+order by month_no, revenue desc;
+
+/* Finding: Contactless brings in 61-63% of revenue every month and
+   Oyster 37-39%, so the payment mix is stable. Contactless journeys
+   cost more on average (about £3.95-£4.00 vs £3.32-£3.40). From January
+   to February contactless revenue fell 23.9% and Oyster 17.5% (13.1%
+   per day overall once February's shorter length is allowed for). Both
+   rose in March (+10.6% and +9.3%), but mostly because March is 3 days
+   longer: revenue per day stayed flat, matching the D5 pattern.
+   Totals reconcile: £79,910.55 from 21,484 journeys. */
