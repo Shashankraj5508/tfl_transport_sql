@@ -34,8 +34,8 @@ raw (as loaded)  →  stg (cleaned)  →  dw (star schema)  →  Tableau
 | 1. Load raw data | `01_load_raw.sql` | ✅ Done |
 | 2. Data quality audit | `02_data_quality.sql` | ✅ Done |
 | 3. Cleaning and staging | `03_staging.sql` | ✅ Done |
-| 4. Star schema | `04_warehouse.sql` | ✅ Done |
-| 5. Business analysis | `05_analysis/` | 🟡 Demand and revenue done; customers and service next |
+| 4. Star schema | `04_dw_model.sql` | ✅ Done |
+| 5. Business analysis | `05_analysis.sql` | 🟡 Demand, revenue and customers done; service next |
 | 6. Pipeline and performance | `06_pipeline.sql` | ⬜ |
 | 7. Tableau dashboard | link to follow | ⬜ |
 | 8. Findings and write-up | this README | ⬜ |
@@ -89,7 +89,7 @@ raw (as loaded)  →  stg (cleaned)  →  dw (star schema)  →  Tableau
 
 ## Phase 4: Star schema
 
-`04_warehouse.sql` models the clean `stg` tables as a star schema in the `dw` schema: fact tables for the events, dimension tables for the things that describe them.
+`04_dw_model.sql` models the clean `stg` tables as a star schema in the `dw` schema: fact tables for the events, dimension tables for the things that describe them.
 
 ```
                  dim_date
@@ -106,7 +106,7 @@ raw (as loaded)  →  stg (cleaned)  →  dw (star schema)  →  Tableau
 | `fact_journey` | one journey | 21,484 | fare, journey time, peak, incomplete and disrupted flags |
 | `fact_service` | one scheduled train | 22,680 | delay, late flag (over 2 minutes), peak and disrupted flags |
 | `fact_disruption` | one disruption | 75 | duration, cause, severity |
-| `dim_date` | one day | 90 | weekday, weekend, week start, month, quarter |
+| `dim_date` | one day | 90 | weekday, weekend, bank holiday, week start, month, quarter |
 | `dim_station` | one station | 28 | name, zone, borough |
 | `dim_line` | one line | 7 | name, mode |
 | `dim_card` | one card | 450 | card type, concession flag, payment type |
@@ -131,7 +131,7 @@ Eighteen business questions in four themes, each answered on the `dw` star schem
 |---|---|---|---|
 | Demand | Planning team | D1–D5 | ✅ Done |
 | Revenue | Finance team | R1–R4 | ✅ Done |
-| Customers | Customer and marketing team | C1–C4 | ⬜ |
+| Customers | Customer and marketing team | C1–C4 | ✅ Done |
 | Service performance | Operations team | S1–S5 | ⬜ |
 
 ### Demand: where and when do people travel?
@@ -232,6 +232,55 @@ To recover the revenue forgone, paid travel would need to rise by about **25%** 
 - **Count card-days, not people.** R4 works at the level of one card on one day, because a cap applies per day; one regular commuter can appear on many days.
 - **State the model's limits.** The cap model is static: it assumes people travel the same amount whatever the cap. A lower cap would encourage extra travel and recover part of the cost, which is why the break-even increase is reported. Travel days are calendar dates; TfL's real capping day runs from 04:30 to 04:29, and real caps vary by zone.
 
+### Customers: who travels, and do they keep travelling?
+
+| # | Question | Technique |
+|---|---|---|
+| C1 | How many cards behave like commuters, occasional travellers or weekend-only travellers, and how much of total travel does each group make? | `LEFT JOIN` from `dim_card` so cards with no journeys still count; `COUNT(DISTINCT CASE ...)`; rule-based segments with `CASE` |
+| C2 | Of the cards that travelled on 15 or more days in January, how many still did in February and in March? | `HAVING` to keep commuter months; one row of month flags per card with `MAX(CASE ...)`; cohort counts in a summary step |
+| C3 | What is the longest run of consecutive days each card travelled, and which cards travel most consistently? | Gaps and islands: date minus `ROW_NUMBER()` as a streak key; `ROW_NUMBER()` and `COUNT(*) OVER` to pick each card's best streak |
+| C4 | How much fare revenue does each payment type bring in each month, and how is the mix changing? | `SUM(...) OVER (PARTITION BY month)` for the monthly mix; `LAG` for month-on-month change |
+
+**Customer segments (C1):** all 450 cards travelled at least once. A third of the cards make three-quarters of the journeys.
+
+| Segment | Cards | % of cards | Journeys | % of journeys | Journeys per card | % of revenue |
+|---|---|---|---|---|---|---|
+| Commuter | 153 | 34.00% | 16,553 | 77.05% | 108.2 | 83.88% |
+| Occasional | 296 | 65.78% | 4,927 | 22.93% | 16.6 | 16.12% |
+| Weekend-only | 1 | 0.22% | 4 | 0.02% | 4.0 | 0.00% |
+
+Commuters (peak travel on 26 or more weekdays, about 2 days a week) average **108 journeys each** in the quarter against 17 for occasional travellers, and bring in **84% of revenue**. Only one card travels at weekends alone.
+
+**Commuter retention (C2):** of **154** January commuters (15 or more travel days), **103 (66.88%)** were still commuters in February and **107 (69.48%)** in March; **102 (66.23%)** stayed all three months. About a third dropped below 15 days in February, and only **5** came back in March. Almost no new commuters appeared (1 in February, 0 in March), so the lost travel was not replaced. This confirms D5: the 13% drop in journeys after January is a **lasting change in habits**, consistent with a shift to hybrid working, not a short dip.
+
+| | Cards | % of January commuters |
+|---|---|---|
+| January commuters | 154 | 100% |
+| Still commuters in February | 103 | 66.88% |
+| Still commuters in March | 107 | 69.48% |
+| Commuters in all three months | 102 | 66.23% |
+| Dropped in February, back in March | 5 | 3.25% |
+| New commuters in February / March | 1 / 0 | n/a |
+
+**Longest travel streak (C3):** the longest run of consecutive travel days is **12 days**, reached by cards 8, 363 and 450, each running Monday to Friday of two working weeks including the weekend in between. Most commuters' best streak is **6 days, Sunday to Friday**, and the most consistent cards (137, 181 and 345) reached it **5 times** each. Because streaks use calendar days, a weekday-only commuter cannot exceed 5 days, so long streaks identify people who also travel at weekends.
+
+**Revenue by payment type (C4):** **contactless brings in 61–63% of revenue every month, Oyster 37–39%**, so the mix is stable. Contactless journeys cost more on average (about £3.95–£4.00 against £3.32–£3.40 for Oyster). From January to February contactless revenue fell 23.9% and Oyster 17.5%; allowing for February's 3 fewer days, revenue per day fell 13.1%, the same as journeys in D5. Both rose in March (+10.6% and +9.3%), but mostly because March is longer: revenue per day stayed flat.
+
+| Month | Contactless | Oyster | Total | Contactless share |
+|---|---|---|---|---|
+| January | £18,969.35 | £11,198.50 | £30,167.85 | 62.88% |
+| February | £14,439.55 | £9,237.95 | £23,677.50 | 60.98% |
+| March | £15,972.65 | £10,092.55 | £26,065.20 | 61.28% |
+
+**Judgement calls that changed the results:**
+
+- **Start from all cards, not just journeys.** C1 uses `LEFT JOIN` from `dim_card` and `COUNT(journey_id)` rather than `COUNT(*)`, so a card with no journeys would show 0 rather than 1 and still be counted.
+- **Order the segment rules.** A card that only travels at weekends is classed as weekend-only before the commuter test is applied, so each card falls into exactly one segment.
+- **Measure retention against a fixed starting group.** C2 follows the January commuters, and counts new commuters and returners separately, so a newcomer cannot hide a loss. Retained in March (107) = all three months (102) + returned (5).
+- **February is shorter.** 15 travel days is 54% of February's days but 48% of January's, a slightly higher bar; and C4's month-on-month changes compare totals, so part of February's fall is its length.
+- **Include incomplete journeys in revenue.** C4 includes their maximum fares because they were charged, so its totals reconcile with R1 and R3 (£79,910.55 from 21,484 journeys). They stay excluded where a completed trip is needed (D4 routes, R4 cap model, journey times).
+- **Calendar-day streaks.** C3 counts consecutive calendar days, which caps weekday-only commuters at 5 days. A working-day version would measure commuter consistency more directly and is a possible extension.
+
 ## How to run
 
 Run the scripts in order in SQL Server Management Studio (or with `sqlcmd`):
@@ -239,8 +288,8 @@ Run the scripts in order in SQL Server Management Studio (or with `sqlcmd`):
 1. `01_load_raw.sql`
 2. `02_data_quality.sql`
 3. `03_staging.sql`
-4. `04_warehouse.sql`
-5. The scripts in `05_analysis/`, in any order (each question runs on its own)
+4. `04_dw_model.sql`
+5. `05_analysis.sql`: each question runs on its own, in any order
 
 `01_load_raw.sql` is about 5.5 MB. If SSMS is slow to open it, run:
 
@@ -252,4 +301,4 @@ sqlcmd -S localhost\SQLEXPRESS -E -i 01_load_raw.sql
 
 Microsoft SQL Server (T-SQL), SQL Server Management Studio, Tableau Public.
 
-**SQL techniques so far:** CTEs (including recursive), window functions (`LAG`, `ROW_NUMBER`, `DENSE_RANK`, `RANK`, running totals with `ROWS UNBOUNDED PRECEDING`), time bucketing with `TIMEFROMPARTS`, conditional aggregation, self-joins, anti-joins (`LEFT JOIN … IS NULL`, `NOT EXISTS`), time-range joins for overlapping intervals, `CROSS APPLY` / `OUTER APPLY`, scenario modelling with `CROSS JOIN` and `VALUES` table constructors, `NULLIF` for safe division, schemas, primary and foreign keys, views, and row-count reconciliation.
+**SQL techniques so far:** CTEs (including recursive), window functions (`LAG`, `ROW_NUMBER`, `DENSE_RANK`, `RANK`, running totals with `ROWS UNBOUNDED PRECEDING`), time bucketing with `TIMEFROMPARTS`, conditional aggregation, self-joins, anti-joins (`LEFT JOIN … IS NULL`, `NOT EXISTS`), time-range joins for overlapping intervals, `CROSS APPLY` / `OUTER APPLY`, scenario modelling with `CROSS JOIN` and `VALUES` table constructors, `NULLIF` for safe division, gaps and islands (date minus `ROW_NUMBER()`), cohort retention flags with `MAX(CASE ...)`, schemas, primary and foreign keys, views, and row-count reconciliation.
