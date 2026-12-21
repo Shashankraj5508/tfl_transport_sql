@@ -691,3 +691,351 @@ order by month_no, revenue desc;
    rose in March (+10.6% and +9.3%), but mostly because March is 3 days
    longer: revenue per day stayed flat, matching the D5 pattern.
    Totals reconcile: £79,910.55 from 21,484 journeys. */
+
+
+/* ==================================================================
+   SERVICE (asked by the Operations team)
+   ================================================================== */
+
+/* ------------------------------------------------------------------
+   S1  On-time performance
+   Question : What percentage of trains on each line run on time,
+              month by month, and how do the lines rank?
+   Tables   : dw.fact_service, dw.dim_line, dw.dim_date
+   Notes    : On time = is_late_2min = 0 (2 minutes late or less).
+              Lines are ranked on the on-time %, not on train counts.
+              Every line runs the same timetable (36 trains a day), so
+              January and March have 1,116 trains per line and
+              February 1,008.
+------------------------------------------------------------------- */
+with monthly as (                       -- one row per line per month
+    select l.line_name,
+           d.month_no,
+           d.month_name,
+           count(*)                                          as trains,
+           sum(case when s.is_late_2min = 0 then 1 else 0 end) as on_time_trains
+    from dw.fact_service s
+    join dw.dim_line l on l.line_id  = s.line_id
+    join dw.dim_date d on d.date_key = s.date_key
+    group by l.line_name, d.month_no, d.month_name
+)
+select line_name,
+       month_name,
+       trains,
+       on_time_trains,
+       cast(100.0 * on_time_trains / nullif(trains, 0) as decimal(5,2)) as on_time_pct,
+       rank() over (partition by month_no
+                    order by 1.0 * on_time_trains / nullif(trains, 0) desc) as rank_in_month
+from monthly
+order by month_no, rank_in_month;
+
+/* Finding: the ranking is identical in all three months. Elizabeth line
+   is the most punctual (93.46%, 93.65%, 95.61%), followed by Victoria
+   (89–91%), Jubilee (81–84%), DLR (76–79%), Northern (68–69%) and
+   Central (55–58%). District is last every month (50.99%, 46.63%,
+   50.99%): about half its trains are more than 2 minutes late.
+   Reliability is a lasting feature of each line, not a monthly swing,
+   so improvement effort should go to District and Central first. */
+
+
+/* ------------------------------------------------------------------
+   S2  Normal days vs disruptions
+   Question : For each line, what is the on-time % on normal service
+              compared with during disruptions? Which lines are
+              unreliable every day, and which only when something
+              goes wrong?
+   Tables   : dw.fact_service, dw.dim_line
+   Notes    : ASSUMPTION. "Unreliable every day" = normal-service
+              on-time % below the average across lines. Measuring
+              against the network rather than a fixed target keeps
+              the threshold grounded in the data.
+              Every disrupted train in this data is more than 2
+              minutes late (0% on time on every line), so the on-time
+              gap cannot separate the lines. Average delay, normal vs
+              disrupted, is added to show how much worse a disruption
+              makes each line.
+              Lines with fewer than 20 disrupted trains are flagged
+              rather than labelled (none are in this data).
+------------------------------------------------------------------- */
+with line_stats as (                    -- one row per line
+    select l.line_name,
+           sum(case when s.is_disrupted = 0 then 1 else 0 end)                         as normal_trains,
+           sum(case when s.is_disrupted = 0 and s.is_late_2min = 0 then 1 else 0 end)  as normal_on_time,
+           sum(case when s.is_disrupted = 1 then 1 else 0 end)                         as disrupted_trains,
+           sum(case when s.is_disrupted = 1 and s.is_late_2min = 0 then 1 else 0 end)  as disrupted_on_time,
+           avg(case when s.is_disrupted = 0 then s.delay_sec / 60.0 end)               as normal_avg_delay_min,
+           avg(case when s.is_disrupted = 1 then s.delay_sec / 60.0 end)               as disrupted_avg_delay_min
+    from dw.fact_service s
+    join dw.dim_line l on l.line_id = s.line_id
+    group by l.line_name
+),
+pct as (
+    select line_name,
+           normal_trains,
+           disrupted_trains,
+           cast(100.0 * normal_on_time    / nullif(normal_trains, 0)    as decimal(5,2)) as normal_on_time_pct,
+           cast(100.0 * disrupted_on_time / nullif(disrupted_trains, 0) as decimal(5,2)) as disrupted_on_time_pct,
+           cast(normal_avg_delay_min    as decimal(5,2))                                 as normal_avg_delay_min,
+           cast(disrupted_avg_delay_min as decimal(5,2))                                 as disrupted_avg_delay_min
+    from line_stats
+),
+network as (                            -- average normal on-time % across lines
+    select cast(avg(normal_on_time_pct) as decimal(5,2)) as avg_normal_pct
+    from pct
+)
+select p.line_name,
+       p.normal_trains,
+       p.normal_on_time_pct,
+       p.normal_avg_delay_min,
+       p.disrupted_trains,
+       p.disrupted_on_time_pct,
+       p.disrupted_avg_delay_min,
+       p.disrupted_avg_delay_min - p.normal_avg_delay_min as extra_delay_min,
+       n.avg_normal_pct                                    as network_avg_normal_pct,
+       case
+           when p.normal_on_time_pct < n.avg_normal_pct then 'Unreliable every day'
+           when p.disrupted_trains < 20                 then 'Too few disrupted trains to judge'
+           else 'Reliable except during disruptions'
+       end as reliability_type
+from pct p
+cross join network n
+order by p.normal_on_time_pct;
+
+/* Finding: on normal days District (51.23%), Central (57.56%) and
+   Northern (68.74%) are below the 75% line average, so they are
+   unreliable every day. DLR (78.63%), Jubilee (83.61%), Victoria
+   (90.34%) and Elizabeth line (94.90%) run well until something goes
+   wrong. During a disruption no line runs on time: all 306 disrupted
+   trains are more than 2 minutes late. District has the most disrupted
+   trains (101 of 306), so it suffers both ways.
+   A disruption hits every line about equally: trains run 15-19 minutes
+   later than on a normal day (Jubilee +15.36, Victoria +18.55), with an
+   average delay of 16-19 minutes whichever line it is. So the
+   difference between lines comes from normal service (average delay
+   0.66 minutes on Elizabeth line, 2.88 on District), not from how they
+   cope with disruption. Fixing District and Central means fixing their
+   everyday running, not only their incident response. */
+
+
+/* ------------------------------------------------------------------
+   S3  Typical and worst delays
+   Question : What are the median and 90th-percentile delays on each
+              line, at peak and off-peak?
+   Tables   : dw.fact_service, dw.dim_line
+   Notes    : PERCENTILE_CONT is a window function in SQL Server, so it
+              needs OVER (PARTITION BY ...) and SELECT DISTINCT to give
+              one row per line and period.
+              Percentiles are taken on exact seconds and converted to
+              minutes at the end.
+              Early trains (negative delay) are kept as they are: an
+              early train is on time or better.
+              Disrupted trains are included, because passengers ride
+              them too.
+              1 January (bank holiday) is off-peak; fact_service was
+              corrected with the is_bank_holiday flag, giving 756 peak
+              and 2,484 off-peak trains per line.
+------------------------------------------------------------------- */
+with delays as (
+    select l.line_name,
+           case when s.is_peak = 1 then 'Peak' else 'Off-peak' end as period,
+           s.delay_sec
+    from dw.fact_service s
+    join dw.dim_line l on l.line_id = s.line_id
+),
+pcts as (                               -- one row per line and period
+    select distinct
+           line_name,
+           period,
+           count(*) over (partition by line_name, period) as trains,
+           percentile_cont(0.5) within group (order by delay_sec)
+               over (partition by line_name, period)       as median_sec,
+           percentile_cont(0.9) within group (order by delay_sec)
+               over (partition by line_name, period)       as p90_sec
+    from delays
+)
+select line_name,
+       period,
+       trains,
+       cast(median_sec / 60.0 as decimal(5,2))                  as median_delay_min,
+       cast(p90_sec    / 60.0 as decimal(5,2))                  as p90_delay_min,
+       rank() over (partition by period order by p90_sec desc)  as worst_p90_rank
+from pcts
+order by period desc, worst_p90_rank;
+
+/* Finding: peak is worse than off-peak on every line, and the line
+   order matches S1 in both periods. District is worst: a peak median
+   of 2.58 minutes (above the 2-minute threshold, so more than half its
+   peak trains are late) and a 90th percentile of 9.56 minutes, so 1
+   peak train in 10 is nearly 10 minutes late. Central follows (2.05 /
+   7.59). Elizabeth line is best (peak 0.62 / 2.08, off-peak 0.42 /
+   1.35). On District the worst delays are about 4 times the typical
+   one, so passengers have to allow for the bad days, not the usual
+   ones. Excluding 1 January from peak (bank holiday) changed the
+   figures by 0.01 minutes at most. */
+
+
+/* ------------------------------------------------------------------
+   S4  Disruption minutes
+   Question : Which disruption causes cost the most minutes in total,
+              and on which lines?
+   Tables   : dw.fact_disruption, dw.dim_line
+   Notes    : DQ5. Disruption 60 (District, 3 February, 13:15–13:38)
+              lies entirely inside disruption 66 (13:00–13:54). NOT
+              EXISTS drops any disruption that lies inside another on
+              the same line and day, so the District signal failure
+              counts 54 minutes, not 77, and 74 disruptions are
+              counted. Two disruptions with identical times would both
+              be dropped; there are none in this data.
+              Totals per cause are worked out in a separate CTE because
+              SQL Server does not allow one window function inside
+              another.
+              Planned engineering works are included; they are
+              scheduled, so the unplanned causes are the ones a
+              reliability programme can reduce.
+------------------------------------------------------------------- */
+with counted as (                       -- drop disruptions contained in another (DQ5)
+    select d.*
+    from dw.fact_disruption d
+    where not exists (
+        select 1
+        from dw.fact_disruption o
+        where o.line_id        = d.line_id
+          and o.date_key       = d.date_key
+          and o.disruption_id <> d.disruption_id
+          and o.start_time    <= d.start_time
+          and o.end_time      >= d.end_time
+    )
+),
+cause_line as (                         -- one row per cause and line
+    select c.cause,
+           l.line_name,
+           count(*)            as disruptions,
+           sum(c.duration_min) as minutes
+    from counted c
+    join dw.dim_line l on l.line_id = c.line_id
+    group by c.cause, l.line_name
+),
+ranked as (                             -- totals per cause and overall
+    select *,
+           sum(minutes) over (partition by cause) as cause_total_min,
+           sum(minutes) over ()                   as all_min
+    from cause_line
+)
+select cause,
+       line_name,
+       disruptions,
+       minutes,
+       cause_total_min,
+       cast(100.0 * cause_total_min / all_min as decimal(5,2)) as cause_pct_of_all_min,
+       dense_rank() over (order by cause_total_min desc)       as cause_rank
+from ranked
+order by cause_rank, minutes desc;
+
+/* Finding: 74 disruptions cost 9,260 minutes. Planned engineering works
+   cost the most (2,525 minutes, 27.27%), and 1,607 of them come from 3
+   long District closures. Signal failures are second (2,021 minutes,
+   21.83%) and the biggest unplanned cause, 30% of the 6,735 unplanned
+   minutes; they are the only cause that hits all 7 lines, most often
+   on Central (6 disruptions, 434 minutes) and DLR (4, 413). Then come
+   train faults (1,387, 14.98%; mostly Central and Jubilee), customer
+   incidents (1,333, 14.40%; Central and District), weather (749,
+   8.09%), track faults (642, 6.93%) and staff shortages (603, 6.51%).
+   By line, District loses the most time (3,091 minutes, a third of
+   the total), then Central (1,931). Both are the least punctual lines
+   in S1, so the disruption record and the timetable record point the
+   same way. Check: disruptions add up to 74 and the District signal
+   failure pair is counted once. */
+
+
+/* ------------------------------------------------------------------
+   S5  Effect on demand
+   Question : When a line is disrupted, do fewer people travel on it
+              compared with the same weekday and hour one week earlier?
+   Tables   : dw.fact_disruption, dw.fact_journey, dw.dim_date,
+              dw.dim_line
+   Notes    : ASSUMPTION. Each disruption is turned into the whole
+              hours it touches (13:15–13:38 counts the 13:00 hour),
+              which dilutes the effect, so a fall is a conservative
+              estimate.
+              Journeys are counted by hour_of_day, the hour they
+              entered the network.
+              A disrupted hour is compared only when the same line,
+              weekday and hour one week earlier exists, was not itself
+              disrupted and was not a bank holiday. Disruptions in the
+              first week of January have no baseline and drop out.
+              Hours with no journeys are kept as 0 (LEFT JOIN with
+              COALESCE). ROLLUP adds the "All lines" total.
+              DQ5's contained disruption is dropped as in S4.
+------------------------------------------------------------------- */
+with counted as (                       -- same overlap rule as S4 (DQ5)
+    select d.*
+    from dw.fact_disruption d
+    where not exists (
+        select 1
+        from dw.fact_disruption o
+        where o.line_id        = d.line_id
+          and o.date_key       = d.date_key
+          and o.disruption_id <> d.disruption_id
+          and o.start_time    <= d.start_time
+          and o.end_time      >= d.end_time
+    )
+),
+hours as (                              -- 0 to 23
+    select h from (values (0),(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),
+                          (12),(13),(14),(15),(16),(17),(18),(19),(20),(21),(22),(23)) v(h)
+),
+disrupted_slots as (                    -- every line / date / hour touched by a disruption
+    select distinct c.line_id, c.date_key, hr.h as hour_of_day
+    from counted c
+    join hours hr
+      on hr.h between datepart(hour, c.start_time) and datepart(hour, c.end_time)
+),
+paired as (                             -- the same weekday and hour one week earlier
+    select s.line_id,
+           s.date_key,
+           s.hour_of_day,
+           b.date_key as base_date_key
+    from disrupted_slots s
+    join dw.dim_date d on d.date_key = s.date_key
+    join dw.dim_date b on b.full_date = dateadd(day, -7, d.full_date)   -- no row before 1 Jan, so the first week drops out
+    where b.is_bank_holiday = 0                                         -- 1 Jan is not a normal baseline
+      and not exists (                                                  -- baseline hour must not be disrupted itself
+          select 1 from disrupted_slots x
+          where x.line_id     = s.line_id
+            and x.date_key    = b.date_key
+            and x.hour_of_day = s.hour_of_day
+      )
+),
+journey_counts as (                     -- journeys per line, date and hour
+    select line_id, date_key, hour_of_day, count(*) as journeys
+    from dw.fact_journey
+    group by line_id, date_key, hour_of_day
+),
+compared as (
+    select p.line_id,
+           coalesce(jd.journeys, 0) as disrupted_journeys,
+           coalesce(jb.journeys, 0) as baseline_journeys
+    from paired p
+    left join journey_counts jd
+           on jd.line_id = p.line_id and jd.date_key = p.date_key      and jd.hour_of_day = p.hour_of_day
+    left join journey_counts jb
+           on jb.line_id = p.line_id and jb.date_key = p.base_date_key and jb.hour_of_day = p.hour_of_day
+)
+select coalesce(l.line_name, 'All lines') as line_name,
+       count(*)                           as disrupted_hours_compared,
+       sum(c.disrupted_journeys)          as journeys_when_disrupted,
+       sum(c.baseline_journeys)           as journeys_week_before,
+       cast(100.0 * (sum(c.disrupted_journeys) - sum(c.baseline_journeys))
+            / nullif(sum(c.baseline_journeys), 0) as decimal(6,2)) as pct_change
+from compared c
+join dw.dim_line l on l.line_id = c.line_id
+group by rollup (l.line_name)
+order by grouping(l.line_name), pct_change;
+
+/* Finding: across 160 disrupted hours, 333 journeys were made against
+   339 in the same hours a week earlier, a fall of only 1.77%.
+   Disruptions do not measurably reduce demand: passengers still travel,
+   they just travel late (S2). The per-line figures range from -57.14%
+   (DLR, 3 vs 7 journeys) to +37.50% (Elizabeth line, 22 vs 16), but
+   with only a few journeys per line and hour these swings are noise.
+   The "All lines" row is the reliable result. */
